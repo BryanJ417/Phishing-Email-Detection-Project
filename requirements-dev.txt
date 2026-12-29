@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=9.0
+PyYAML>=6.0
+pysigma>=1.0
+yara-python>=4.5

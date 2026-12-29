@@ -1,0 +1,10 @@
+Authentication-Results: mx.receiver.example; dkim=none; spf=pass; dmarc=none
+From: "x\" | delete <script>alert(1)</script>" <a@hostile.example>
+To: user@receiver.example
+Subject: =?utf-8?B?PGltZyBzcmM9eCBvbmVycm9yPWFsZXJ0KDEpPg0KQmNjOiB2aWN0aW1Ab3RoZXIuZXhhbXBsZQ==?=
+Message-ID: <h1@hostile.example>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<a href='http://hostile.example/a"|delete`x`\*?q=&#39;or&#39;
+z'>open</a> <a href="http://[broken/x">bad</a>

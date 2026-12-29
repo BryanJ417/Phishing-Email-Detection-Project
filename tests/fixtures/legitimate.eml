@@ -1,0 +1,11 @@
+Authentication-Results: mx.receiver.example; dkim=pass; spf=pass; dmarc=pass
+Received: from mail.corp.example (mail.corp.example [192.0.2.10]) by mx.receiver.example with ESMTPS id abc123;
+ Mon, 05 Jan 2026 10:00:00 +0000
+From: Team <news@corp.example>
+Reply-To: help@support.corp.example
+To: user@receiver.example
+Subject: Monthly update
+Message-ID: <news1@corp.example>
+Content-Type: text/plain; charset=utf-8
+
+Read it at https://www.corp.example/news (archive: https://www.corp.example/news_(old)).
