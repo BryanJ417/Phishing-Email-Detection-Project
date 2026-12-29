@@ -1,0 +1,21 @@
+Authentication-Results: mx.receiver.example; dkim=pass; spf=pass; dmarc=pass
+Received: from mail.supplier.example (mail.supplier.example [198.51.100.7]) by mx.receiver.example with ESMTPS id abc123;
+ Mon, 05 Jan 2026 10:00:00 +0000
+From: Accounts <billing@supplier.example>
+To: user@receiver.example
+Subject: Invoice 1001
+Message-ID: <inv1001@supplier.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b2"
+
+--b2
+Content-Type: text/plain; charset=utf-8
+
+Invoice attached.
+--b2
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="invoice.bin"
+Content-Transfer-Encoding: base64
+
+aGFybWxlc3MgdGVzdCBjb250ZW50IHN0YW5kaW5nIGluIGZvciBtYWx3YXJlCg==
+--b2--

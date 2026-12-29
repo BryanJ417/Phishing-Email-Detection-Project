@@ -1,0 +1,12 @@
+Authentication-Results: mx.receiver.example; dkim=fail; spf=fail; dmarc=fail
+Received: from relay.example (relay.example [203.0.113.80]) by mx.receiver.example with ESMTPS id abc123;
+ Mon, 05 Jan 2026 10:00:00 +0000
+Authentication-Results: relay.example; dkim=pass; spf=pass; dmarc=pass
+From: CEO <ceo@corp.example>
+Reply-To: ceo@freemail.example
+To: user@receiver.example
+Subject: Are you at your desk?
+Message-ID: <bec1@relay.example>
+Content-Type: text/plain; charset=utf-8
+
+I need a quick favour.
