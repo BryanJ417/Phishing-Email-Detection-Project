@@ -1,25 +1,38 @@
 import base64
-import time
 import threading
+import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Callable, Dict, List, Optional
+from urllib.parse import quote
+
 import requests
 
 from ioc_extractor import IOCBundle
+
+_VT_API = "https://www.virustotal.com/api/v3"
+_VT_ENDPOINTS = {"url": "urls", "domain": "domains", "ip": "ip_addresses", "hash": "files"}
+_VT_GUI_PATHS = {"url": "url", "domain": "domain", "ip": "ip-address", "hash": "file"}
+
+# Most IOCs looked up per email, to protect the API quota
+_MAX_LOOKUPS = {"url": 5, "domain": 5, "ip": 3, "hash": 10}
 
 
 @dataclass
 class VTResult:
     ioc_type: str       # "url", "domain", "ip", "hash"
     ioc_value: str
-    malicious_count: int
-    suspicious_count: int
-    harmless_count: int
-    total_engines: int
-    reputation_score: int
-    threat_labels: List[str]
-    vt_link: str
-    raw_response: dict
+    malicious_count: int = 0
+    suspicious_count: int = 0
+    harmless_count: int = 0
+    total_engines: int = 0
+    reputation_score: int = 0
+    threat_labels: List[str] = field(default_factory=list)
+    vt_link: str = ""
+    # "found": engines gave a verdict. "not_found": VirusTotal has no verdict for it.
+    # "error": the lookup failed. "skipped": over the per-email limit.
+    # Only "found" with zero detections is evidence that an IOC is clean.
+    status: str = "found"
+    detail: str = ""
 
 
 @dataclass
@@ -33,165 +46,132 @@ class EnrichedReport:
 
 
 class RateLimiter:
-    """Token bucket rate limiter, thread-safe."""
+    """
+    Spaces requests evenly across all threads. Sleeping while holding the lock is
+    deliberate: waiting threads queue on the lock, so no two can start a request
+    inside the same interval.
+    """
 
     def __init__(self, requests_per_minute: int):
         self._interval = 60.0 / max(requests_per_minute, 1)
         self._lock = threading.Lock()
-        self._last_request_time = 0.0
+        self._next_allowed = 0.0
 
     def acquire(self) -> None:
-        """Block until a token is available."""
+        """Block until the next request may be sent."""
         with self._lock:
-            now = time.monotonic()
-            elapsed = now - self._last_request_time
-            if elapsed < self._interval:
-                time.sleep(self._interval - elapsed)
-            self._last_request_time = time.monotonic()
+            wait = self._next_allowed - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._next_allowed = time.monotonic() + self._interval
 
 
-def enrich_ioc_bundle(bundle: IOCBundle, api_key: str, rate_limiter: RateLimiter, config: dict) -> EnrichedReport:
-    """Enrich all IOCs in the bundle via VirusTotal API."""
+class VTCache:
+    """
+    Remembers lookups for one batch so an IOC seen in several emails costs one request.
+    The per-IOC lock makes a second thread wait for a lookup already in progress.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._ioc_locks: Dict[tuple, threading.Lock] = {}
+        self._results: Dict[tuple, VTResult] = {}
+
+    def get_or_lookup(self, key: tuple, lookup: Callable[[], VTResult]) -> VTResult:
+        with self._lock:
+            ioc_lock = self._ioc_locks.setdefault(key, threading.Lock())
+        with ioc_lock:
+            if key in self._results:
+                return self._results[key]
+            result = lookup()
+            if result.status != "error":  # let a later email retry a failed lookup
+                self._results[key] = result
+            return result
+
+
+def enrich_ioc_bundle(bundle: IOCBundle, api_key: str, rate_limiter: RateLimiter, config: dict,
+                      cache: Optional[VTCache] = None) -> EnrichedReport:
+    """Enrich the IOCs in the bundle via VirusTotal API."""
     start = time.time()
+    cache = cache or VTCache()
     vt_results = []
-
     thresholds = config.get("SEVERITY_THRESHOLDS", {"critical": 10, "high": 5, "medium": 1})
+    submit_unknown = config.get("VT_SUBMIT_UNKNOWN_URLS", False)
 
-    # Limit IOCs per type to avoid excessive API calls
-    for url in bundle.urls[:5]:
-        result = _lookup_url(url, api_key, rate_limiter)
-        if result:
-            vt_results.append(result)
+    # dict.fromkeys: a hash can be both an attachment and quoted in the body
+    hashes = list(dict.fromkeys([a.sha256 for a in bundle.attachments] + bundle.body_hashes))
+    iocs = {"url": bundle.urls, "domain": bundle.domains, "ip": bundle.ip_addresses, "hash": hashes}
 
-    for domain in bundle.domains[:5]:
-        result = _lookup_domain(domain, api_key, rate_limiter)
-        if result:
-            vt_results.append(result)
-
-    for ip in bundle.ip_addresses[:3]:
-        result = _lookup_ip(ip, api_key, rate_limiter)
-        if result:
-            vt_results.append(result)
-
-    for attachment in bundle.attachments[:5]:
-        result = _lookup_hash(attachment.sha256, api_key, rate_limiter)
-        if result:
-            vt_results.append(result)
-
-    for h in bundle.body_hashes[:5]:
-        result = _lookup_hash(h, api_key, rate_limiter)
-        if result:
-            vt_results.append(result)
+    for ioc_type, values in iocs.items():
+        limit = _MAX_LOOKUPS[ioc_type]
+        for value in values[:limit]:
+            vt_results.append(cache.get_or_lookup(
+                (ioc_type, value),
+                lambda: _lookup(ioc_type, value, api_key, rate_limiter, submit_unknown),
+            ))
+        for value in values[limit:]:
+            vt_results.append(VTResult(ioc_type, value, status="skipped",
+                                       detail="per-email lookup limit"))
 
     severity, score = _calculate_severity(vt_results, bundle, thresholds)
-    is_phishing = severity in ("critical", "high", "medium")
 
     return EnrichedReport(
         ioc_bundle=bundle,
         vt_results=vt_results,
         severity=severity,
         severity_score=score,
-        is_phishing=is_phishing,
+        is_phishing=severity in ("critical", "high", "medium"),
         processing_time_seconds=round(time.time() - start, 2),
     )
 
 
-def _lookup_url(url: str, api_key: str, rate_limiter: RateLimiter) -> Optional[VTResult]:
-    """Look up URL reputation on VirusTotal."""
+def _lookup(ioc_type: str, value: str, api_key: str, rate_limiter: RateLimiter,
+            submit_unknown: bool = False) -> VTResult:
+    """Look up one IOC on VirusTotal. Always returns a result; check its status."""
+    headers = {"x-apikey": api_key}
+    # VT identifies a URL by its unpadded URL-safe base64 form
+    ioc_id = _url_id(value) if ioc_type == "url" else quote(value, safe="")
     try:
         rate_limiter.acquire()
-        url_id = base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-        headers = {"x-apikey": api_key}
-        resp = requests.get(
-            f"https://www.virustotal.com/api/v3/urls/{url_id}",
-            headers=headers,
-            timeout=15,
-        )
+        resp = requests.get(f"{_VT_API}/{_VT_ENDPOINTS[ioc_type]}/{ioc_id}",
+                            headers=headers, timeout=15)
         if resp.status_code == 404:
-            rate_limiter.acquire()
-            requests.post(
-                "https://www.virustotal.com/api/v3/urls",
-                headers=headers,
-                data={"url": url},
-                timeout=15,
-            )
-            return VTResult(
-                ioc_type="url", ioc_value=url,
-                malicious_count=0, suspicious_count=0, harmless_count=0,
-                total_engines=0, reputation_score=0, threat_labels=[],
-                vt_link=_build_vt_link("url", url), raw_response={},
-            )
+            detail = "not in VirusTotal"
+            if ioc_type == "url" and submit_unknown:
+                rate_limiter.acquire()
+                post = requests.post(f"{_VT_API}/urls", headers=headers,
+                                     data={"url": value}, timeout=15)
+                detail += ("; submitted for scanning" if post.status_code == 200
+                           else f"; submission failed (HTTP {post.status_code})")
+            return VTResult(ioc_type, value, status="not_found", detail=detail)
         if resp.status_code != 200:
-            return None
-        return _parse_vt_response(resp.json(), "url", url)
-    except Exception as e:
-        print(f"[vt] URL lookup failed for {url[:50]}: {e}")
-        return None
+            print(f"[vt] {ioc_type} lookup failed: HTTP {resp.status_code}")
+            return VTResult(ioc_type, value, status="error", detail=f"HTTP {resp.status_code}")
+        return _parse_vt_response(resp.json(), ioc_type, value)
+    except (requests.RequestException, ValueError, AttributeError, TypeError) as e:
+        print(f"[vt] {ioc_type} lookup failed: {type(e).__name__}")
+        return VTResult(ioc_type, value, status="error", detail=type(e).__name__)
 
 
-def _lookup_domain(domain: str, api_key: str, rate_limiter: RateLimiter) -> Optional[VTResult]:
-    """Look up domain reputation on VirusTotal."""
-    try:
-        rate_limiter.acquire()
-        resp = requests.get(
-            f"https://www.virustotal.com/api/v3/domains/{domain}",
-            headers={"x-apikey": api_key},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return None
-        return _parse_vt_response(resp.json(), "domain", domain)
-    except Exception as e:
-        print(f"[vt] Domain lookup failed for {domain}: {e}")
-        return None
-
-
-def _lookup_ip(ip: str, api_key: str, rate_limiter: RateLimiter) -> Optional[VTResult]:
-    """Look up IP address reputation on VirusTotal."""
-    try:
-        rate_limiter.acquire()
-        resp = requests.get(
-            f"https://www.virustotal.com/api/v3/ip_addresses/{ip}",
-            headers={"x-apikey": api_key},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return None
-        return _parse_vt_response(resp.json(), "ip", ip)
-    except Exception as e:
-        print(f"[vt] IP lookup failed for {ip}: {e}")
-        return None
-
-
-def _lookup_hash(file_hash: str, api_key: str, rate_limiter: RateLimiter) -> Optional[VTResult]:
-    """Look up file hash reputation on VirusTotal. Works for MD5, SHA1, SHA256."""
-    try:
-        rate_limiter.acquire()
-        resp = requests.get(
-            f"https://www.virustotal.com/api/v3/files/{file_hash}",
-            headers={"x-apikey": api_key},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return None
-        return _parse_vt_response(resp.json(), "hash", file_hash)
-    except Exception as e:
-        print(f"[vt] Hash lookup failed for {file_hash[:16]}...: {e}")
-        return None
+def _url_id(url: str) -> str:
+    return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
 
 
 def _parse_vt_response(data: dict, ioc_type: str, ioc_value: str) -> VTResult:
     """Parse VirusTotal API response into a VTResult."""
-    attrs = data.get("data", {}).get("attributes", {})
+    obj = data.get("data", {})
+    attrs = obj.get("attributes", {})
     stats = attrs.get("last_analysis_stats", {})
-    results = attrs.get("last_analysis_results", {})
 
     threat_labels = []
-    for engine_result in results.values():
+    for engine_result in attrs.get("last_analysis_results", {}).values():
         if engine_result.get("category") in ("malicious", "suspicious"):
             label = engine_result.get("result")
             if label and label not in threat_labels:
                 threat_labels.append(label)
+
+    # Leave out engines that timed out or do not support the file type
+    total = sum(stats.get(k, 0) for k in ("malicious", "suspicious", "harmless", "undetected"))
 
     return VTResult(
         ioc_type=ioc_type,
@@ -199,11 +179,13 @@ def _parse_vt_response(data: dict, ioc_type: str, ioc_value: str) -> VTResult:
         malicious_count=stats.get("malicious", 0),
         suspicious_count=stats.get("suspicious", 0),
         harmless_count=stats.get("harmless", 0),
-        total_engines=sum(stats.values()) if stats else 0,
+        total_engines=total,
         reputation_score=attrs.get("reputation", 0),
         threat_labels=threat_labels[:10],
-        vt_link=_build_vt_link(ioc_type, ioc_value),
-        raw_response=data,
+        vt_link=(f"https://www.virustotal.com/gui/{_VT_GUI_PATHS[ioc_type]}/"
+                 f"{quote(obj.get('id') or ioc_value, safe='')}"),
+        status="found" if total else "not_found",
+        detail="" if total else "no engine verdicts",
     )
 
 
@@ -217,6 +199,7 @@ def _calculate_severity(vt_results: List[VTResult], bundle: IOCBundle, threshold
 
     if bundle.reply_to_mismatch:
         score += 3
+    # Only an explicit "fail" scores. softfail, none and errors are reported but not scored.
     if bundle.dkim_result == "fail":
         score += 2
     if bundle.spf_result == "fail":
@@ -230,21 +213,9 @@ def _calculate_severity(vt_results: List[VTResult], bundle: IOCBundle, threshold
         return "high", score
     elif score >= thresholds.get("medium", 1):
         return "medium", score
-    elif any(r.suspicious_count > 0 for r in vt_results):
+    elif score > 0:
         return "low", score
+    # Nothing bad was found, but that only means "clean" if every IOC got a verdict
+    if any(r.status != "found" for r in vt_results):
+        return "unknown", score
     return "clean", score
-
-
-def _build_vt_link(ioc_type: str, ioc_value: str) -> str:
-    """Return the direct VirusTotal GUI URL for the IOC."""
-    base = "https://www.virustotal.com/gui"
-    if ioc_type == "url":
-        url_id = base64.urlsafe_b64encode(ioc_value.encode()).decode().rstrip("=")
-        return f"{base}/url/{url_id}"
-    elif ioc_type == "domain":
-        return f"{base}/domain/{ioc_value}"
-    elif ioc_type == "ip":
-        return f"{base}/ip-address/{ioc_value}"
-    elif ioc_type == "hash":
-        return f"{base}/file/{ioc_value}"
-    return base
