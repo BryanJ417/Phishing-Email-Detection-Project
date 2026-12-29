@@ -1,0 +1,13 @@
+# Credentials
+.env
+
+# Output: contains real email metadata
+reports/
+*.db
+*.db-journal
+
+# Python
+__pycache__/
+.pytest_cache/
+venv/
+.venv/

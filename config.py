@@ -11,8 +11,12 @@ def load_config() -> dict:
     if missing:
         raise EnvironmentError(f"Missing required environment variables: {', '.join(missing)}")
 
+    imap_server = os.getenv("IMAP_SERVER", "imap.gmail.com")
+    # Gmail stamps its Authentication-Results headers with this ID
+    default_authserv_id = "mx.google.com" if imap_server == "imap.gmail.com" else ""
+
     return {
-        "IMAP_SERVER": os.getenv("IMAP_SERVER", "imap.gmail.com"),
+        "IMAP_SERVER": imap_server,
         "IMAP_PORT": int(os.getenv("IMAP_PORT", "993")),
         "EMAIL_ADDRESS": os.getenv("EMAIL_ADDRESS"),
         "EMAIL_PASSWORD": os.getenv("EMAIL_PASSWORD"),
@@ -24,6 +28,8 @@ def load_config() -> dict:
         "VT_API_KEY": os.getenv("VT_API_KEY"),
         "MAX_WORKERS": int(os.getenv("MAX_WORKERS", "4")),
         "VT_REQUESTS_PER_MINUTE": int(os.getenv("VT_REQUESTS_PER_MINUTE", "4")),
+        "VT_SUBMIT_UNKNOWN_URLS": os.getenv("VT_SUBMIT_UNKNOWN_URLS", "false").lower() == "true",
+        "TRUSTED_AUTHSERV_ID": os.getenv("TRUSTED_AUTHSERV_ID", default_authserv_id),
         "SEVERITY_THRESHOLDS": {
             "critical": int(os.getenv("SEVERITY_CRITICAL", "10")),
             "high": int(os.getenv("SEVERITY_HIGH", "5")),
@@ -34,8 +40,3 @@ def load_config() -> dict:
         "REPORTS_DIR": os.getenv("REPORTS_DIR", "reports"),
         "MAX_EMAILS_PER_RUN": int(os.getenv("MAX_EMAILS_PER_RUN", "50")),
     }
-
-
-def get_vt_rate_limit(config: dict) -> float:
-    """Return seconds-per-request based on VT_REQUESTS_PER_MINUTE setting."""
-    return 60.0 / config["VT_REQUESTS_PER_MINUTE"]
