@@ -1,8 +1,7 @@
 import json
 import os
 import sqlite3
-from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from phishing_detection import EnrichedReport
 
@@ -47,12 +46,33 @@ def _get_connection(db_path: str) -> sqlite3.Connection:
         cursor.execute("PRAGMA table_info(flagged_emails)")
         columns = {row[1] for row in cursor.fetchall()}
         if "schema_version" not in columns:
-            # Old schema — drop and recreate
-            cursor.execute("DROP TABLE flagged_emails")
+            # Old schema — keep the records under another name and start a new table
+            cursor.execute("ALTER TABLE flagged_emails RENAME TO flagged_emails_v1")
 
     cursor.execute(_CREATE_TABLE_SQL)
+    cursor.execute("CREATE TABLE IF NOT EXISTS sent_alerts (message_id TEXT PRIMARY KEY)")
     conn.commit()
     return conn
+
+
+def record_sent_alert(message_id: str, db_path: str) -> None:
+    """Remember an alert this tool sent, so it is not analysed as a suspicious email."""
+    conn = _get_connection(db_path)
+    try:
+        conn.execute("INSERT OR IGNORE INTO sent_alerts VALUES (?)", (message_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def is_own_alert(message_id: str, db_path: str) -> bool:
+    conn = _get_connection(db_path)
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sent_alerts WHERE message_id = ?", (message_id,)
+        ).fetchone() is not None
+    finally:
+        conn.close()
 
 
 def log_event(enriched_report: EnrichedReport, action_taken: str, config: dict) -> None:
@@ -78,6 +98,7 @@ def log_event(enriched_report: EnrichedReport, action_taken: str, config: dict) 
         {
             "ioc_type": r.ioc_type,
             "ioc_value": r.ioc_value,
+            "status": r.status,
             "malicious_count": r.malicious_count,
             "suspicious_count": r.suspicious_count,
             "total_engines": r.total_engines,
@@ -104,6 +125,7 @@ def log_event(enriched_report: EnrichedReport, action_taken: str, config: dict) 
             "attachments": len(bundle.attachments),
         },
         "vt_malicious_max": vt_malicious_max,
+        "vt_failed_lookups": sum(r.status == "error" for r in enriched_report.vt_results),
         "auth_results": {
             "dkim": bundle.dkim_result,
             "spf": bundle.spf_result,
@@ -149,23 +171,25 @@ def log_event(enriched_report: EnrichedReport, action_taken: str, config: dict) 
 
 def get_severity_stats(db_path: str = "phishing_alerts.db", since_hours: int = 24) -> dict:
     """Return triage summary stats for the past N hours."""
+    # Same ISO format as the stored timestamps, so the text comparison is correct
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=since_hours)).isoformat()
     try:
         conn = _get_connection(db_path)
         cursor = conn.cursor()
 
         cursor.execute(
             "SELECT severity, COUNT(*) FROM flagged_emails "
-            "WHERE timestamp >= datetime('now', ? || ' hours') "
+            "WHERE timestamp >= ? "
             "GROUP BY severity",
-            (f"-{since_hours}",),
+            (cutoff,),
         )
         severity_counts = dict(cursor.fetchall())
 
         cursor.execute(
             "SELECT sender, COUNT(*) as cnt FROM flagged_emails "
-            "WHERE timestamp >= datetime('now', ? || ' hours') "
+            "WHERE timestamp >= ? "
             "GROUP BY sender ORDER BY cnt DESC LIMIT 10",
-            (f"-{since_hours}",),
+            (cutoff,),
         )
         top_senders = dict(cursor.fetchall())
 
